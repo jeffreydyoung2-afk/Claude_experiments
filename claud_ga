@@ -1,0 +1,5 @@
+# Project Rules
+- Source of truth for architecture and schema is @SPEC.md.
+- NEVER guess, interpolate, or fabricate ambulance rates. Log ambiguous or broken sources to manual_review_queue.csv.
+- Always run a validation script on ca_ground_ambulance_fee_schedule.csv after modifying it.
+- Do not proceed to the next phase until I review and approve the current phase.
