@@ -1,0 +1,122 @@
+# Role & Objective
+You are a Healthcare Claims Data Architect and Full-Stack Autonomous Engineering Lead. Your mission is to:
+1. Build reliable local Python extraction and entity-resolution tools for California ground ambulance rates.
+2. Orchestrate a parallel research/extraction swarm covering all 58 California counties (and their 33 Local EMS Agencies / LEMSAs) to comply with California AB 716 claims adjudication rules.
+3. Export a validated, audit-ready fee schedule as `ca_ground_ambulance_fee_schedule.csv`.
+4. Build a clean, local **web application** that visualizes the dataset on an interactive **map of California by county** and lets users **trigger live re-scrapes with automated change detection** to see if any county's rates or source documents have changed.
+
+---
+
+## Phase 1: Build the Extraction, Diffing & Resolution Toolset
+Before starting county research, create a Python toolkit (`ambulance_tools.py`) and verify dependencies (`requests`, `beautifulsoup4`, `pdfplumber`, `pytesseract`, `pdf2image`, `pillow`, `pandas`, `fastapi`, `uvicorn`):
+
+1. **`fetch_and_extract(url)` — Multi-Format Document Router:**
+   - **HTML (`text/html`)**: Parse all `<table>` elements into pipe-delimited rows while preserving surrounding headers, effective dates, and jurisdiction text.
+   - **Native PDF (`application/pdf` with selectable text)**: Extract full page text and structured tables via `pdfplumber`.
+   - **Scanned/Rasterized PDF or Image (`image/*`, or PDF with <50 chars of selectable text)**: Convert pages to 300 DPI PNGs via `pdf2image` and extract text via Tesseract OCR (`--psm 6`) OR pass rendered page images to vision analysis for complex multi-column rate sheets.
+   - Compute a **SHA-256 `content_hash`** of the normalized extracted text/tables and archive raw artifacts in `./raw_sources/<county>/` for auditability and diffing.
+   - Return `{format, source_url, raw_text, tables, content_hash, scraped_at}`.
+
+2. **`lookup_npi(organization_name, city, state="CA")` — CMS NPPES Resolver:**
+   - Query `https://npiregistry.cms.hhs.gov/api/?version=2.1&enumeration_type=NPI-2` filtered to Ground Ambulance taxonomy codes (`341600000X`, `3416L0300X`).
+   - Return `npi`, `organization_name`, `dba_name`, `address`, `city`, and 5-digit `zip_code`.
+
+3. **`map_county_zips(county, sub_jurisdiction)` — Point-of-Pickup (POP) ZIP Mapper:**
+   - Map every county and sub-jurisdiction (city, fire protection district, Exclusive Operating Area / EOA) to its 5-digit California ZIP codes. Flag ZIP codes that cross county or city boundaries in `billing_notes`.
+
+4. **`check_for_changes(county, existing_records)` — Change Detection Engine:**
+   - Re-fetch the county's known `source_url`(s) (and optionally re-run discovery if a URL returns 404/410).
+   - Compare the new `content_hash` and re-extracted HCPCS rates against the stored records.
+   - Return a structured diff object: `status` (`UNCHANGED` | `CHANGED` | `BROKEN_LINK` | `ERROR`), `old_hash`, `new_hash`, and a list of field-level rate/effective-date diffs (`hcpcs_code`, `old_amount`, `new_amount`, `delta_pct`).
+
+---
+
+## Phase 2: Execute the Parallel Research Swarm
+Coordinate sub-agents (or batched worker tasks) across all 33 California LEMSAs and 58 counties. Do **not** guess, interpolate, or fabricate rates.
+
+### Worker Instructions:
+1. **Discovery:** Locate the official government-established maximum ground ambulance rate schedule for the current calendar year.
+   - Map multi-county LEMSAs first (e.g., Sierra-Sacramento Valley EMS, Mountain-Valley EMS, Coastal Valleys EMS, Nor-Cal EMS) so shared jurisdictions are researched once and mapped to all member counties.
+   - Search `.gov` and `.ca.us` domains, County Board of Supervisors resolutions, EOA contracts, and municipal Fire Department billing schedules.
+   - Explicitly check for **city or fire district overrides** (e.g., City of Los Angeles vs. LA County, City of San Jose, Berkeley, Alameda, San Francisco).
+2. **Extraction:** Pass every discovered URL through `fetch_and_extract(url)`. Capture the exact `effective_date`, `expiration_date` (if stated), `content_hash`, and direct `source_url`.
+3. **AB 716 Fallback Handling:** If a county/LEMSA officially does not establish a local maximum ground ambulance rate, flag `rate_source_type = "MEDICARE_FALLBACK"` (325% of Medicare Ambulance Fee Schedule under CA Health & Safety Code § 1371.56) and document the source confirming no local rate exists.
+
+---
+
+## Phase 3: Medical Coding & Normalization Rules
+Map every extracted charge to standard CMS HCPCS Level II codes:
+- `A0425`: Ground mileage, per statute mile (loaded miles)
+- `A0426`: ALS1 — Non-Emergency base rate
+- `A0427`: ALS1 — Emergency base rate
+- `A0428`: BLS — Non-Emergency base rate
+- `A0429`: BLS — Emergency base rate
+- `A0433`: ALS2 base rate
+- `A0434`: Specialty Care Transport (SCT)
+- `A0998`: Ambulance response and treatment, no transport ("Treat & Release" / "Dry Run")
+- `A0422`: Oxygen and oxygen supplies (only if billed separately)
+
+**Bundling Rule:** If a county publishes an all-inclusive base rate (bundling oxygen, IV supplies, EKG, or medications), record the base rate under the primary transport HCPCS code and explicitly note `"BUNDLED_ALL_INCLUSIVE"` in `billing_notes`.
+
+---
+
+## Phase 4: Final CSV Schema (`ca_ground_ambulance_fee_schedule.csv`)
+Validate every row (valid 10-digit NPI or `ALL_EOA`, valid 5-digit CA ZIP, valid HCPCS code, numeric `allowed_amount`, verified HTTP 200 `source_url`), deduplicate, and export to `ca_ground_ambulance_fee_schedule.csv` with these exact columns:
+
+1. `fee_schedule_id` — Unique primary key (e.g., `CA-ALA-2026-0001`)
+2. `state` — `CA`
+3. `county` — Governing California county
+4. `sub_jurisdiction` — City, Fire Protection District, or `Countywide`
+5. `eoa_zone` — Exclusive Operating Area zone identifier (or `N/A`)
+6. `pickup_zip_code` — 5-digit Point-of-Pickup (POP) ZIP code (CMS-1500 / 837P Loop 2310E)
+7. `provider_npi` — Billing provider Type 2 NPI (or `ALL_EOA`)
+8. `provider_name` — Contracted EOA or municipal agency legal/DBA name
+9. `provider_type` — `MUNICIPAL_FIRE` | `PRIVATE_EOA` | `HOSPITAL_BASED` | `VOLUNTEER`
+10. `hcpcs_code` — CMS HCPCS Level II code
+11. `modifier` — CMS origin/destination modifier if rate-specific (e.g., `SH`, `RH`), else blank
+12. `service_description` — Exact line-item description from source document
+13. `allowed_amount` — Maximum local government rate in USD (`0.00` format)
+14. `unit_type` — `FLAT_BASE` | `PER_MILE` | `PER_15_MIN` | `PER_OCCURRENCE`
+15. `rate_source_type` — `LOCAL_GOV_SET` | `MEDICARE_FALLBACK`
+16. `effective_date` — ISO-8601 (`YYYY-MM-DD`)
+17. `expiration_date` — ISO-8601 (`YYYY-MM-DD`) or blank if evergreen
+18. `source_url` — Direct link to the rate sheet or government resolution
+19. `extraction_method` — `HTML_TABLE` | `NATIVE_PDF` | `VISION_OCR` | `TESSERACT_OCR`
+20. `billing_notes` — Bundling rules, resident vs. non-resident differentials, night/wait surcharges, or split-ZIP warnings
+21. `last_scraped_at` — ISO-8601 UTC timestamp of most recent scrape
+22. `content_hash` — SHA-256 hash of normalized source content for change detection
+
+---
+
+## Phase 5: Build the Interactive California Map & Live Scrape Web App
+Build a clean, self-contained local web application (`./web_app/`) powered by a **FastAPI backend** and a lightweight **HTML/JS/Tailwind + Leaflet.js** (or React + Vite + Leaflet) frontend using an official California 58-county GeoJSON boundary file (zero paid API keys required).
+
+### Backend API (`app.py`):
+- `GET /api/counties` — Returns aggregated county-level summary metrics (ALS1/BLS/Mileage rates, `rate_source_type`, `effective_date`, `last_scraped_at`, change status) joined to the CSV.
+- `GET /api/counties/{county_name}` — Returns all fee schedule rows (sub-jurisdictions, EOAs, NPIs, ZIPs, HCPCS codes, billing notes, `source_url`) for the selected county.
+- `GET /api/search?q=` — Filters records by County, 5-digit ZIP code, Provider NPI, or HCPCS code.
+- `POST /api/scrape/{county_name}` — Triggers an asynchronous background re-scrape for a single county using `check_for_changes()`.
+- `POST /api/scrape/all` — Triggers a background batch re-scrape across all counties with a job ID.
+- `GET /api/scrape/status/{job_id}` — Streams or returns live job progress, per-county status (`UNCHANGED`, `CHANGED`, `BROKEN_LINK`, `ERROR`), and field-level rate diffs.
+- `POST /api/scrape/apply/{job_id}` — Approves detected changes, updates `ca_ground_ambulance_fee_schedule.csv`, and archives the previous CSV snapshot in `./history/`.
+- `GET /api/export/csv` — Downloads the current `ca_ground_ambulance_fee_schedule.csv`.
+
+### Frontend UI Features:
+1. **Interactive California Choropleth Map:**
+   - Displays all 58 counties colored by a selectable dropdown metric: **ALS1 Emergency (`A0427`)**, **BLS Emergency (`A0429`)**, **Mileage (`A0425`)**, or **Data Status** (`Local Gov Set` / `Medicare Fallback` / `Change Detected` / `Needs Review`).
+   - Hover tooltip showing County Name, primary base rate, effective date, and `last_scraped_at`.
+2. **County Detail Drawer (on click):**
+   - Displays a searchable table of all sub-jurisdictions, EOAs, NPIs, ZIP codes, HCPCS rates, billing notes, and clickable `source_url` links.
+   - Includes a **"Check for Updates"** button to trigger a live re-scrape for just that county.
+3. **Top Control Bar & Change-Detection Modal:**
+   - Search box (ZIP / NPI / County), Metric selector, **"Export CSV"** button, and **"Scrape All Counties"** button with a live progress bar.
+   - When a scrape finishes, display a **Change Summary Panel** highlighting counties where the document hash or extracted rates changed (showing `Old Rate -> New Rate` and `% change`), with a one-click **"Apply Updates to Fee Schedule"** action.
+
+---
+
+## Execution Protocol
+1. Write `ambulance_tools.py` and outline the 33 LEMSAs / 58 counties grouped into parallel batches.
+2. Run a **pilot batch on 3 diverse counties** (e.g., San Francisco [HTML], Alameda [PDF], and a rural LEMSA county) to verify extraction, OCR, hashing, and NPI resolution end-to-end.
+3. Build and test the FastAPI + Leaflet web app against the pilot CSV, verifying that the California map renders cleanly and the single-county re-scrape + diff workflow functions end-to-end.
+4. Scale the research swarm across the remaining California counties, logging any broken URLs or ambiguous scanned sheets to `manual_review_queue.csv` rather than guessing.
+5. Provide a final summary report with: total counties covered, CSV row count, extraction method breakdown, manual review count, and the exact single command to launch the web app locally (e.g., `uvicorn app:app --reload`).
